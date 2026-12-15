@@ -1,12 +1,13 @@
 {
   "name": "opencode-show-image",
-  "version": "0.1.0",
-  "description": "Draws ```image fenced code blocks as inline pictures in the OpenCode TUI",
+  "version": "0.2.0",
+  "description": "Draws ```image and ```svg-render fenced code blocks as inline pictures in the OpenCode TUI",
   "type": "module",
   "private": true,
   "license": "MIT",
   "scripts": {
     "test": "bun test",
+    "preview": "bun preview.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -16,5 +17,8 @@
     "@types/bun": "^1.4.5",
     "solid-js": "1.9.17",
     "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "@resvg/resvg-wasm": "^2.6.2"
   }
 }

@@ -61,6 +61,8 @@ let dir: string
 beforeAll(() => {
   dir = mkdtempSync(path.join(tmpdir(), "show-image-"))
   writeFileSync(path.join(dir, "wide.png"), png(32, 16))
+  // The plugin saves a theme snapshot for the preview script; keep it out of the real cache.
+  process.env.XDG_CACHE_HOME = path.join(dir, "cache")
 })
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -133,7 +135,7 @@ describe("plugin in a headless renderer", () => {
       },
     }
     const cleanup = await plugin.setup(context as never)
-    expect(Object.keys(renderers).sort()).toEqual(["image", "img"])
+    expect(Object.keys(renderers).sort()).toEqual(["image", "img", "svg-render"])
 
     const style = SyntaxStyle.fromStyles({}, (setup.renderer as never as { nativeScene: never }).nativeScene)
     const markdown = new MarkdownRenderable(setup.renderer, {
@@ -172,8 +174,78 @@ describe("plugin in a headless renderer", () => {
     expect(frame).toContain("After")
     expect(frame).not.toContain("```")
 
+    markdown.destroy()
     if (typeof cleanup === "function") await cleanup()
     expect(Object.keys(renderers)).toEqual([])
+  })
+
+  test("draws a closed ```svg-render fence, and reports SVG errors in place", async () => {
+    const renderers: Record<string, MarkdownCodeBlockRenderer> = {}
+    const cleanup = await plugin.setup({
+      options: {},
+      renderer: setup.renderer,
+      location: { directory: dir },
+      theme: {},
+      themeMode: "dark",
+      markdown: {
+        registerCodeBlockRenderer(language: string, render: MarkdownCodeBlockRenderer) {
+          renderers[language] = render
+          return () => delete renderers[language]
+        },
+      },
+    } as never)
+
+    const style = SyntaxStyle.fromStyles({}, (setup.renderer as never as { nativeScene: never }).nativeScene)
+    const markdown = new MarkdownRenderable(setup.renderer, {
+      width: "100%",
+      syntaxStyle: style,
+      content: [
+        "Chart:",
+        "",
+        "```svg-render",
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 70"><rect width="280" height="70" fill="var(--c1)"/></svg>',
+        "```",
+        "",
+        "```svg-render",
+        "<svg",
+        "```",
+        "",
+        "Done",
+      ].join("\n"),
+      renderBlock: createMarkdownCodeBlockRenderer(renderers),
+    })
+    setup.renderer.root.add(markdown)
+
+    const images = () => {
+      const found: ImageRenderable[] = []
+      const walk = (node: Renderable) => {
+        if (node instanceof ImageRenderable) found.push(node)
+        for (const child of node.getChildren() as Renderable[]) walk(child)
+      }
+      walk(markdown)
+      return found
+    }
+    const drawn = () => images().filter((image) => image.image !== null)
+    const deadline = Date.now() + 3_000
+    while (!(drawn().length === 1 && setup.captureCharFrame().includes("svg-render:")) && Date.now() < deadline) {
+      await setup.renderOnce()
+      await Bun.sleep(10)
+    }
+    await setup.renderOnce()
+
+    // Test terminal: no pixel size, so the 9x18 fallback cell. Natural width 280 * zoom fits in 80 columns.
+    const image = drawn()[0]!
+    expect(image.width).toBeGreaterThan(10)
+    expect(image.width).toBeLessThanOrEqual(80)
+    expect(image.height).toBeGreaterThan(1)
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain("Chart:")
+    expect(frame).toContain("svg-render:")
+    expect(frame).toContain("Done")
+    expect(frame).not.toContain("<svg")
+
+    markdown.destroy()
+    if (typeof cleanup === "function") await cleanup()
   })
 
   test("an unclosed fence falls back to the default code block", () => {

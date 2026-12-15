@@ -1,5 +1,5 @@
 /**
- * opencode-show-image: draws ```image fenced code blocks as inline pictures in the OpenCode TUI.
+ * opencode-show-image: draws ```image and ```svg-render fenced code blocks as inline pictures in the OpenCode TUI.
  *
  *     ```image
  *     docs/art/reckon.webp
@@ -9,6 +9,9 @@
  * Each non-empty line is one image: an absolute path, a `~/` path, a path relative to the session's directory, a
  * `file://` URL, or an http(s) URL. OpenTUI's ImageRenderable picks the terminal protocol (kitty, sixel, or a
  * half-block fallback), so this file only resolves paths, caches decoded images, and sizes them to the transcript.
+ *
+ * A ```svg-render block holds SVG source. Its `var(--token)` colours come from the OpenCode theme, its text uses the
+ * terminal font, and `font-size: 14` matches the chat text; see svg.ts.
  */
 import { Plugin } from "@opencode/plugin/tui"
 import {
@@ -25,6 +28,7 @@ import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { paletteFromTheme, rasterise, resolveFonts, saveSnapshot, type FontSet, type Snapshot, type ThemeLike } from "./svg"
 
 interface Options {
   /** Widest an image may be, in terminal columns. */
@@ -33,10 +37,19 @@ interface Options {
   readonly maxHeight: number
   /** Show the file name under each image. */
   readonly caption: boolean
+  /** Font family for SVG text; defaults to the terminal's (Ghostty config), then `monospace`. */
+  readonly fontFamily?: string
+  /** Extra font files for SVG text, e.g. for glyphs the main font lacks. */
+  readonly fontFiles: readonly string[]
+  /** Multiplies the SVG text size; 1 makes `font-size: 14` match the chat text. */
+  readonly textScale: number
 }
 
-const DEFAULTS: Options = { maxWidth: 120, maxHeight: 40, caption: true }
+const DEFAULTS: Options = { maxWidth: 120, maxHeight: 40, caption: true, fontFiles: [], textScale: 1 }
 const LANGUAGES = ["image", "img"]
+const SVG_LANGUAGES = ["svg-render"]
+/** Used when the terminal does not report its pixel size (e.g. the half-block fallback). */
+const FALLBACK_CELL = { width: 9, height: 18 }
 const CACHE_LIMIT = 24
 
 function readOptions(raw: Record<string, unknown> | undefined): Options {
@@ -46,6 +59,10 @@ function readOptions(raw: Record<string, unknown> | undefined): Options {
     maxWidth: num(raw?.maxWidth, DEFAULTS.maxWidth),
     maxHeight: num(raw?.maxHeight, DEFAULTS.maxHeight),
     caption: typeof raw?.caption === "boolean" ? raw.caption : DEFAULTS.caption,
+    fontFamily: typeof raw?.fontFamily === "string" && raw.fontFamily ? raw.fontFamily : undefined,
+    fontFiles: Array.isArray(raw?.fontFiles) ? raw.fontFiles.filter((f): f is string => typeof f === "string") : [],
+    textScale:
+      typeof raw?.textScale === "number" && raw.textScale > 0 && raw.textScale < 10 ? raw.textScale : DEFAULTS.textScale,
   }
 }
 
@@ -232,42 +249,224 @@ class ImageBlock extends BoxRenderable {
   }
 }
 
+type Host = RenderContext & {
+  nativeScene?: { resourceContext?: unknown }
+  resolution?: { width: number; height: number } | null
+}
+
+interface RenderedSvg {
+  readonly image: NativeImage
+  readonly columns: number
+  readonly rows: number
+}
+
+/** Rasterised SVGs keyed by source, look and width; streaming and resizes ask for the same drawing often. */
+class SvgCache {
+  private readonly entries = new Map<string, Promise<RenderedSvg>>()
+
+  constructor(private readonly owner: unknown) {}
+
+  get(key: string, make: () => Promise<RenderedSvg>): Promise<RenderedSvg> {
+    const hit = this.entries.get(key)
+    if (hit) {
+      this.entries.delete(key)
+      this.entries.set(key, hit)
+      return hit
+    }
+    const making = make()
+    making.catch(() => {
+      if (this.entries.get(key) === making) this.entries.delete(key)
+    })
+    this.entries.set(key, making)
+    while (this.entries.size > CACHE_LIMIT) {
+      const [oldest, promise] = this.entries.entries().next().value!
+      this.entries.delete(oldest)
+      promise.then((rendered) => rendered.image.dispose()).catch(() => {})
+    }
+    return making
+  }
+
+  decode(png: Uint8Array): NativeImage {
+    const options = this.owner ? ({ owner: this.owner } as Parameters<typeof NativeImage.decode>[1]) : undefined
+    return NativeImage.decode(png, options)
+  }
+
+  clear() {
+    for (const promise of this.entries.values()) promise.then((rendered) => rendered.image.dispose()).catch(() => {})
+    this.entries.clear()
+  }
+}
+
+/** One ```svg-render block: the drawing, rasterised for the width the transcript gives it. */
+class SvgBlock extends BoxRenderable {
+  private readonly image: ImageRenderable
+  private columns = 0
+  private generation = 0
+  private errorNote?: TextRenderable
+
+  constructor(
+    private readonly host: Host,
+    private readonly source: string,
+    private readonly cache: SvgCache,
+    private readonly snapshot: (columns: number) => Snapshot,
+    private readonly options: Options,
+    private readonly colors: { muted: ColorInput; error: ColorInput },
+  ) {
+    super(host, { width: "100%", flexDirection: "column", marginTop: 1, marginBottom: 1 })
+    this.image = new ImageRenderable(host, { width: 1, height: 1, fit: "fit", protocol: "auto" })
+    this.add(this.image)
+    // Layout normally reports the real width first; draw at the renderer width if it never does.
+    queueMicrotask(() => {
+      if (!this.columns && !this.isDestroyed) this.draw(Math.max(1, Math.min(host.width, this.options.maxWidth)))
+    })
+  }
+
+  private retries = 0
+  private retryTimer?: ReturnType<typeof setTimeout>
+
+  private draw(columns: number) {
+    this.columns = columns
+    const generation = ++this.generation
+    const snapshot = this.snapshot(columns)
+    // OpenTUI learns the terminal's pixel size some time after startup, with no event. Until then the cell size is a
+    // guess, so redraw once it is known; give up after ~10 s (some terminals never report it).
+    if (this.retryTimer) clearTimeout(this.retryTimer)
+    if (!this.host.resolution) this.waitForResolution()
+    const key = JSON.stringify([this.source, snapshot, this.options.textScale, this.options.maxHeight])
+    this.cache
+      .get(key, async () => {
+        const rendered = await rasterise(this.source, snapshot, {
+          textScale: this.options.textScale,
+          maxRows: this.options.maxHeight,
+        })
+        return { image: this.cache.decode(rendered.png), columns: rendered.columns, rows: rendered.rows }
+      })
+      .then(
+        (rendered) => {
+          if (this.isDestroyed || generation !== this.generation) return
+          this.clearError()
+          this.image.source = rendered.image
+          this.image.width = rendered.columns
+          this.image.height = rendered.rows
+        },
+        (error) => {
+          if (this.isDestroyed || generation !== this.generation) return
+          const reason = error instanceof Error ? error.message : String(error)
+          this.showError(`svg-render: ${reason}`)
+        },
+      )
+  }
+
+  private waitForResolution() {
+    if (this.retries >= 40) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      this.retries++
+      if (this.isDestroyed) return
+      if (this.host.resolution) this.draw(this.columns)
+      else this.waitForResolution()
+    }, 250)
+  }
+
+  protected override destroySelf(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer)
+    super.destroySelf()
+  }
+
+  private showError(message: string) {
+    this.clearError()
+    this.image.width = 0
+    this.image.height = 0
+    this.errorNote = new TextRenderable(this.host, {
+      content: message,
+      fg: this.colors.error,
+      attributes: TextAttributes.DIM,
+      wrapMode: "word",
+    })
+    this.add(this.errorNote)
+  }
+
+  private clearError() {
+    if (!this.errorNote) return
+    this.remove(this.errorNote)
+    this.errorNote.destroy()
+    this.errorNote = undefined
+  }
+
+  protected override onResize(width: number, height: number): void {
+    super.onResize(width, height)
+    const columns = Math.max(1, Math.min(Math.trunc(width), this.options.maxWidth))
+    if (width <= 0 || columns === this.columns) return
+    this.draw(columns)
+  }
+}
+
 export default Plugin.define({
   id: "opencode-show-image",
   setup(context) {
     const options = readOptions(context.options as Record<string, unknown> | undefined)
-    const renderer = context.renderer as unknown as RenderContext & {
-      nativeScene?: { resourceContext?: unknown }
-      resolution?: { width: number; height: number } | null
-    }
+    const renderer = context.renderer as unknown as Host
     const cache = new ImageCache(renderer.nativeScene?.resourceContext)
+    const svgCache = new SvgCache(renderer.nativeScene?.resourceContext)
+    let fonts: FontSet | undefined
 
-    const render: MarkdownCodeBlockRenderer = (block) => {
+    const colors = () => {
+      const theme = context.theme as unknown as {
+        text?: { muted?: ColorInput; feedback?: { error?: { base?: ColorInput } } }
+      }
+      return {
+        muted: theme.text?.muted ?? "#808080",
+        error: theme.text?.feedback?.error?.base ?? "#d75f5f",
+      }
+    }
+
+    const snapshot = (columns: number): Snapshot => {
+      fonts ??= resolveFonts(options.fontFamily, options.fontFiles)
+      const resolution = renderer.resolution
+      const cell =
+        resolution && renderer.width > 0 && renderer.height > 0
+          ? { width: resolution.width / renderer.width, height: resolution.height / renderer.height }
+          : FALLBACK_CELL
+      const mode = context.themeMode === "light" ? "light" : "dark"
+      const result: Snapshot = {
+        palette: paletteFromTheme(context.theme as unknown as ThemeLike, mode, fonts.family),
+        mode,
+        font: fonts,
+        cell,
+        columns,
+      }
+      saveSnapshot(result)
+      return result
+    }
+
+    const renderImages: MarkdownCodeBlockRenderer = (block) => {
       // Show the raw fence while it streams; the paths are only complete once it closes.
       if (!block.closed) return undefined
       const lines = parseBlock(block.text)
       if (lines.length === 0) return undefined
       const base = context.location?.directory ?? process.cwd()
-      const theme = context.theme as unknown as {
-        text?: { muted?: ColorInput; feedback?: { error?: { base?: ColorInput } } }
-      }
-      const colors = {
-        muted: theme.text?.muted ?? "#808080",
-        error: theme.text?.feedback?.error?.base ?? "#d75f5f",
-      }
       return new ImageBlock(
         renderer,
         lines.map((line) => resolveRef(line, base)),
         cache,
         options,
-        colors,
+        colors(),
       )
     }
 
-    const unregister = LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, render))
+    const renderSvg: MarkdownCodeBlockRenderer = (block) => {
+      if (!block.closed || !block.text.trim()) return undefined
+      return new SvgBlock(renderer, block.text, svgCache, snapshot, options, colors())
+    }
+
+    const unregister = [
+      ...LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderImages)),
+      ...SVG_LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderSvg)),
+    ]
     return () => {
       for (const off of unregister) off()
       cache.clear()
+      svgCache.clear()
     }
   },
 })
