@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { deflateSync } from "node:zlib"
 import path from "node:path"
-import plugin, { cellPixels, fitCells, parseBlock, resolveRef } from "./tui"
+import plugin, { cellPixels, fitCells, gridColumns, parseBlock, resolveRef } from "./tui"
 
 /** A minimal RGBA PNG, so the test needs no image fixtures checked in. */
 function png(width: number, height: number): Uint8Array {
@@ -61,6 +61,7 @@ let dir: string
 beforeAll(() => {
   dir = mkdtempSync(path.join(tmpdir(), "show-image-"))
   writeFileSync(path.join(dir, "wide.png"), png(32, 16))
+  writeFileSync(path.join(dir, "tall.png"), png(16, 32))
   // The plugin saves a theme snapshot for the preview script; keep it out of the real cache.
   process.env.XDG_CACHE_HOME = path.join(dir, "cache")
 })
@@ -108,6 +109,21 @@ describe("fitCells", () => {
   })
   test("respects maxWidth", () => {
     expect(fitCells({ ...base, available: 300, imageWidth: 2000, imageHeight: 100 }).width).toBe(120)
+  })
+})
+
+describe("gridColumns", () => {
+  test("one image always takes a single column", () => {
+    expect(gridColumns(1, 200)).toBe(1)
+  })
+  test("puts images side by side while each cell keeps 32 columns", () => {
+    expect(gridColumns(2, 66)).toBe(2)
+    expect(gridColumns(2, 65)).toBe(1)
+    expect(gridColumns(3, 87)).toBe(2)
+    expect(gridColumns(3, 120)).toBe(3)
+  })
+  test("never uses more than four columns", () => {
+    expect(gridColumns(9, 400)).toBe(4)
   })
 })
 
@@ -197,6 +213,99 @@ describe("plugin in a headless renderer", () => {
     markdown.destroy()
     if (typeof cleanup === "function") await cleanup()
     expect(Object.keys(renderers)).toEqual([])
+  })
+
+  test("lays images side by side, and a click opens a viewer that browses and closes", async () => {
+    const renderers: Record<string, MarkdownCodeBlockRenderer> = {}
+    let layer: (() => { mode?: string; commands?: readonly { bind?: string | false; run: () => unknown }[] }) | undefined
+    const modes: string[] = []
+    const cleanup = await plugin.setup({
+      options: {},
+      renderer: setup.renderer,
+      location: { directory: dir },
+      theme: {},
+      themeMode: "dark",
+      keymap: {
+        layer: (factory: NonNullable<typeof layer>) => (layer = factory),
+        mode: {
+          push(mode: string) {
+            modes.push(mode)
+            return () => modes.splice(modes.lastIndexOf(mode), 1)
+          },
+        },
+      },
+      markdown: {
+        registerCodeBlockRenderer(language: string, render: MarkdownCodeBlockRenderer) {
+          renderers[language] = render
+          return () => delete renderers[language]
+        },
+      },
+    } as never)
+    const press = (bind: string) => layer!().commands!.find((command) => command.bind === bind)!.run()
+    expect(layer!().mode).toBe("show-image-viewer")
+
+    const style = SyntaxStyle.fromStyles({}, (setup.renderer as never as { nativeScene: never }).nativeScene)
+    const markdown = new MarkdownRenderable(setup.renderer, {
+      width: "100%",
+      syntaxStyle: style,
+      content: "```image\nwide.png\ntall.png\n```\n",
+      renderBlock: createMarkdownCodeBlockRenderer(renderers),
+    })
+    setup.renderer.root.add(markdown)
+    const images = () => {
+      const found: ImageRenderable[] = []
+      const walk = (node: Renderable) => {
+        if (node instanceof ImageRenderable) found.push(node)
+        for (const child of node.getChildren() as Renderable[]) walk(child)
+      }
+      walk(setup.renderer.root)
+      return found
+    }
+    const deadline = Date.now() + 3_000
+    while (!images().every((image) => image.image !== null && image.width > 1) && Date.now() < deadline) {
+      await setup.renderOnce()
+      await Bun.sleep(10)
+    }
+    await setup.renderOnce()
+
+    // 80 columns fit two 32+ column cells: same row, different columns.
+    const [wide, tall] = images()
+    expect(wide!.screenY).toBe(tall!.screenY)
+    expect(tall!.screenX).toBeGreaterThan(wide!.screenX + wide!.width)
+    expect(wide!.width).toBeLessThanOrEqual(39)
+
+    await setup.mockMouse.click(wide!.screenX + 1, wide!.screenY + 1)
+    await setup.renderOnce()
+    expect(modes).toEqual(["show-image-viewer"])
+    expect(images()).toHaveLength(3)
+    let frame = setup.captureCharFrame()
+    expect(frame).toContain("wide.png  ·  32×16  ·  1/2")
+    expect(frame).toContain("esc or click to close")
+
+    press("right")
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("tall.png  ·  16×32  ·  2/2")
+    press("right")
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("wide.png  ·  32×16  ·  1/2")
+
+    press("escape")
+    await setup.renderOnce()
+    expect(modes).toEqual([])
+    expect(images()).toHaveLength(2)
+    expect(setup.captureCharFrame()).not.toContain("esc or click to close")
+
+    // A click anywhere on the viewer closes it too.
+    await setup.mockMouse.click(tall!.screenX + 1, tall!.screenY + 1)
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("tall.png  ·  16×32  ·  2/2")
+    await setup.mockMouse.click(0, 0)
+    await setup.renderOnce()
+    expect(modes).toEqual([])
+    expect(images()).toHaveLength(2)
+
+    markdown.destroy()
+    if (typeof cleanup === "function") await cleanup()
   })
 
   test("draws a closed ```svg-render fence, and reports SVG errors in place", async () => {

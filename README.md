@@ -25,6 +25,13 @@ Each non-empty line is one image: an absolute path, a `~/` path, a path relative
 `file://` URL or an http(s) URL. Lines starting with `#` are skipped. `img` works as the fence language too. A
 missing or undecodable file shows a short error line instead.
 
+Several images in one block sit side by side in a wrapping grid, up to four per row, as long as each keeps at least
+32 columns; otherwise they stack.
+
+Click an image to view it full screen, fitted to the terminal, with its name and pixel size. `←`/`→` (or `h`/`l`)
+browse the other images of the same block; `Esc`, `q` or a click closes the viewer. While it is open the viewer has
+its own input mode, so `Esc` closes it rather than interrupting the agent.
+
 ## `svg-render` blocks
 
 ````markdown

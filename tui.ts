@@ -23,6 +23,7 @@ import {
   type ColorInput,
   type MarkdownCodeBlockRenderer,
   type RenderContext,
+  type Renderable,
 } from "@opentui/core"
 import { statSync } from "node:fs"
 import { homedir } from "node:os"
@@ -213,14 +214,36 @@ class ImageCache {
   }
 }
 
+/** Columns between grid cells. */
+const GRID_GAP = 2
+/** Narrowest a grid cell may get before images stack instead, in columns. */
+const MIN_CELL = 32
+/** Most images side by side. */
+const MAX_GRID_COLUMNS = 4
+
+/**
+ * How many images of a block sit side by side in `available` columns: as many as fit at `MIN_CELL` columns or wider,
+ * up to the image count and `MAX_GRID_COLUMNS`.
+ */
+export function gridColumns(count: number, available: number): number {
+  const fit = Math.floor((available + GRID_GAP) / (MIN_CELL + GRID_GAP))
+  return Math.max(1, Math.min(count, fit, MAX_GRID_COLUMNS))
+}
+
+/** A loaded image the viewer can show. */
+export interface ViewerItem {
+  readonly label: string
+  readonly image: NativeImage
+}
+
 interface Item {
   readonly ref: Resolved
   readonly frame: BoxRenderable
   image?: ImageRenderable
-  size?: { width: number; height: number }
+  native?: NativeImage
 }
 
-/** One ```image block: a column of pictures, each optionally captioned. */
+/** One ```image block: its pictures in a wrapping grid, each optionally captioned. Clicking one opens the viewer. */
 class ImageBlock extends BoxRenderable {
   private readonly items: Item[] = []
   private available: number
@@ -231,10 +254,21 @@ class ImageBlock extends BoxRenderable {
     private readonly cache: ImageCache,
     private readonly options: Options,
     private readonly colors: { muted: ColorInput; error: ColorInput },
+    private readonly open: (items: ViewerItem[], index: number) => void,
   ) {
-    super(host, { width: "100%", flexDirection: "column", marginTop: 1, marginBottom: 1, gap: 1 })
+    super(host, {
+      width: "100%",
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "flex-start",
+      columnGap: GRID_GAP,
+      rowGap: 1,
+      marginTop: 1,
+      marginBottom: 1,
+    })
     this.available = Math.max(1, host.width)
     for (const ref of refs) this.addItem(ref)
+    this.layout()
   }
 
   private addItem(ref: Resolved) {
@@ -247,15 +281,20 @@ class ImageBlock extends BoxRenderable {
       return
     }
     const image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
+    image.onMouseUp = (event) => {
+      if (event.button !== 0 || event.isDragging) return
+      this.openAt(item)
+      event.stopPropagation()
+    }
     item.image = image
     frame.add(image)
     if (this.options.caption) this.note(frame, ref.label, this.colors.muted)
     this.cache.get(ref.key, ref.kind === "file" ? ref.file : ref.url).then(
       (native) => {
         if (this.isDestroyed || image.isDestroyed) return
-        item.size = { width: native.width, height: native.height }
+        item.native = native
         image.source = native
-        this.layoutItem(item)
+        this.layout()
       },
       (error) => {
         if (this.isDestroyed || frame.isDestroyed) return
@@ -264,7 +303,19 @@ class ImageBlock extends BoxRenderable {
         item.image = undefined
         const reason = error instanceof Error ? error.message : String(error)
         this.note(frame, `${ref.label}: ${reason}`, this.colors.error, 0)
+        this.layout()
       },
+    )
+  }
+
+  /** Opens the viewer on `item`, browsing the block's loaded images. */
+  private openAt(item: Item) {
+    const loaded = this.items.filter((entry) => entry.native && entry.image)
+    const index = loaded.indexOf(item)
+    if (index < 0) return
+    this.open(
+      loaded.map((entry) => ({ label: entry.ref.label, image: entry.native! })),
+      index,
     )
   }
 
@@ -273,15 +324,24 @@ class ImageBlock extends BoxRenderable {
     parent.add(text, index)
   }
 
-  private layoutItem(item: Item) {
-    if (!item.image || !item.size) return
-    const cellPixelWidth = cellPixels(this.host)?.width
+  private layout() {
+    const columns = gridColumns(this.items.length, this.available)
+    const cell =
+      columns === 1 ? this.available : Math.floor((this.available - GRID_GAP * (columns - 1)) / columns)
+    for (const item of this.items) {
+      item.frame.width = columns === 1 ? "100%" : cell
+      this.layoutItem(item, cell)
+    }
+  }
+
+  private layoutItem(item: Item, available: number) {
+    if (!item.image || !item.native) return
     const fitted = fitCells({
-      available: this.available,
-      imageWidth: item.size.width,
-      imageHeight: item.size.height,
+      available,
+      imageWidth: item.native.width,
+      imageHeight: item.native.height,
       cellAspect: item.image.cellAspectRatio,
-      cellPixelWidth,
+      cellPixelWidth: cellPixels(this.host)?.width,
       maxWidth: this.options.maxWidth,
       maxHeight: this.options.maxHeight,
     })
@@ -295,7 +355,131 @@ class ImageBlock extends BoxRenderable {
     super.onResize(width, height)
     if (width <= 0 || Math.trunc(width) === this.available) return
     this.available = Math.trunc(width)
-    for (const item of this.items) this.layoutItem(item)
+    this.layout()
+  }
+}
+
+/** Input mode pushed while the viewer is open, so its keys win over the session's (Esc would interrupt the agent). */
+const VIEWER_MODE = "show-image-viewer"
+
+interface ViewerHost extends CellSource {
+  readonly root: BoxRenderable
+  readonly currentFocusedRenderable?: Renderable | null
+  on(event: "resize", listener: () => void): unknown
+  off(event: "resize", listener: () => void): unknown
+  requestRender(): void
+}
+
+/** A full-terminal overlay showing one image fitted to the screen; ←/→ browse its block, Esc or a click closes it. */
+class Viewer {
+  private overlay?: BoxRenderable
+  private image?: FittedImage
+  private header?: TextRenderable
+  private hint?: TextRenderable
+  private items: ViewerItem[] = []
+  private index = 0
+  private popMode?: () => void
+  private refocus?: Renderable | null
+  private readonly relayout = () => this.layout()
+
+  constructor(
+    private readonly host: RenderContext & ViewerHost,
+    private readonly mode: { push(mode: string): () => void } | undefined,
+    private readonly colors: () => { muted: ColorInput; text: ColorInput; background: ColorInput },
+  ) {}
+
+  get isOpen(): boolean {
+    return this.overlay !== undefined
+  }
+
+  open(items: ViewerItem[], index: number) {
+    if (items.length === 0) return
+    this.close()
+    this.items = items
+    this.index = Math.max(0, Math.min(index, items.length - 1))
+    const colors = this.colors()
+    const overlay = new BoxRenderable(this.host, {
+      position: "absolute",
+      left: 0,
+      top: 0,
+      width: "100%",
+      height: "100%",
+      zIndex: 10_000,
+      backgroundColor: colors.background as string,
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 1,
+    })
+    overlay.onMouseUp = (event) => {
+      if (event.button !== 0) return
+      event.stopPropagation()
+      this.close()
+    }
+    this.header = new TextRenderable(this.host, { content: "", fg: colors.text, wrapMode: "none" })
+    this.image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
+    this.hint = new TextRenderable(this.host, { content: "", fg: colors.muted, attributes: TextAttributes.DIM })
+    overlay.add(this.header)
+    overlay.add(this.image)
+    overlay.add(this.hint)
+    this.overlay = overlay
+    this.host.root.add(overlay)
+    this.refocus = this.host.currentFocusedRenderable
+    this.refocus?.blur()
+    this.popMode = this.mode?.push(VIEWER_MODE)
+    this.host.on("resize", this.relayout)
+    this.show()
+  }
+
+  close() {
+    const overlay = this.overlay
+    if (!overlay) return
+    this.overlay = undefined
+    this.host.off("resize", this.relayout)
+    this.popMode?.()
+    this.popMode = undefined
+    this.host.root.remove(overlay)
+    overlay.destroyRecursively()
+    this.image = this.header = this.hint = undefined
+    this.items = []
+    const refocus = this.refocus
+    this.refocus = undefined
+    if (refocus && !refocus.isDestroyed) refocus.focus()
+    this.host.requestRender()
+  }
+
+  step(delta: number) {
+    if (!this.overlay || this.items.length < 2) return
+    this.index = (this.index + delta + this.items.length) % this.items.length
+    this.show()
+  }
+
+  private show() {
+    const item = this.items[this.index]
+    if (!item || !this.image || !this.header || !this.hint) return
+    const position = this.items.length > 1 ? `  ·  ${this.index + 1}/${this.items.length}` : ""
+    this.header.content = `${item.label}  ·  ${item.image.width}×${item.image.height}${position}`
+    this.hint.content = `${this.items.length > 1 ? "←/→ browse  ·  " : ""}esc or click to close`
+    this.image.source = item.image
+    this.layout()
+  }
+
+  private layout() {
+    const item = this.items[this.index]
+    if (!item || !this.image) return
+    // Two text lines and their gaps, plus a row of margin top and bottom.
+    const fitted = fitCells({
+      available: Math.max(1, this.host.width - 4),
+      imageWidth: item.image.width,
+      imageHeight: item.image.height,
+      cellAspect: this.image.cellAspectRatio,
+      cellPixelWidth: cellPixels(this.host)?.width,
+      maxWidth: Math.max(1, this.host.width - 4),
+      maxHeight: Math.max(1, this.host.height - 6),
+    })
+    this.image.width = fitted.width
+    this.image.height = fitted.height
+    this.host.requestRender()
   }
 }
 
@@ -485,6 +669,25 @@ export default Plugin.define({
       return result
     }
 
+    const viewer = new Viewer(renderer as never, context.keymap?.mode, () => {
+      const theme = context.theme as unknown as ThemeLike
+      const palette = paletteFromTheme(theme, context.themeMode === "light" ? "light" : "dark", "monospace")
+      return { muted: palette.muted ?? "#a0a0a0", text: palette.fg ?? "#e0e0e0", background: palette.bg ?? "#1e1e1e" }
+    })
+    context.keymap?.layer(() => ({
+      mode: VIEWER_MODE,
+      priority: 1_000,
+      commands: [
+        { title: "Close image", bind: "escape", run: () => viewer.close() },
+        { title: "Close image", bind: "q", run: () => viewer.close() },
+        { title: "Previous image", bind: "left", run: () => viewer.step(-1) },
+        { title: "Previous image", bind: "h", run: () => viewer.step(-1) },
+        { title: "Next image", bind: "right", run: () => viewer.step(1) },
+        { title: "Next image", bind: "l", run: () => viewer.step(1) },
+      ],
+    }))
+    const openViewer = (items: ViewerItem[], index: number) => viewer.open(items, index)
+
     const renderImages: MarkdownCodeBlockRenderer = (block) => {
       // Show the raw fence while it streams; the paths are only complete once it closes.
       if (!block.closed) return undefined
@@ -497,6 +700,7 @@ export default Plugin.define({
         cache,
         options,
         colors(),
+        openViewer,
       )
     }
 
@@ -510,6 +714,7 @@ export default Plugin.define({
       ...SVG_LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderSvg)),
     ]
     return () => {
+      viewer.close()
       for (const off of unregister) off()
       cache.clear()
       svgCache.clear()
