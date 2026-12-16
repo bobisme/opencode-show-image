@@ -133,7 +133,10 @@ export function cellPixels(
   return aspect >= 1.2 && aspect <= 3.2 ? cell : null
 }
 
-/** An ImageRenderable that sizes by the trusted cell shape, so it draws what fitCells laid out. */
+/**
+ * An ImageRenderable that reports the trusted cell shape. Native code draws it and fits with its own (possibly wrong)
+ * cell shape, so blocks use `fit: "fill"`: fitCells already gave the box the image's shape.
+ */
 class FittedImage extends ImageRenderable {
   constructor(
     private readonly cellHost: CellSource,
@@ -243,7 +246,7 @@ class ImageBlock extends BoxRenderable {
       this.note(frame, `${ref.label}: ${ref.reason}`, this.colors.error)
       return
     }
-    const image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fit", protocol: "auto" })
+    const image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
     item.image = image
     frame.add(image)
     if (this.options.caption) this.note(frame, ref.label, this.colors.muted)
@@ -360,7 +363,7 @@ class SvgBlock extends BoxRenderable {
     private readonly colors: { muted: ColorInput; error: ColorInput },
   ) {
     super(host, { width: "100%", flexDirection: "column", marginTop: 1, marginBottom: 1 })
-    this.image = new ImageRenderable(host, { width: 1, height: 1, fit: "fit", protocol: "auto" })
+    this.image = new ImageRenderable(host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
     this.add(this.image)
     // Layout normally reports the real width first; draw at the renderer width if it never does.
     queueMicrotask(() => {
