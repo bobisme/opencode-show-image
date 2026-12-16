@@ -1,5 +1,5 @@
 /**
- * opencode-show-image: draws ```image and ```svg-render fenced code blocks as inline pictures in the OpenCode TUI.
+ * opencode-show-image: draws ```image, ```svg-render and ```dot fenced code blocks as inline pictures in the OpenCode TUI.
  *
  *     ```image
  *     docs/art/reckon.webp
@@ -29,6 +29,8 @@ import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { dotToSvg } from "./graphviz"
+import { ZOOM_STEP, clampView, cropOf, initialView, panBy, zoomAt, type View } from "./zoom"
 import { paletteFromTheme, rasterise, resolveFonts, saveSnapshot, type FontSet, type Snapshot, type ThemeLike } from "./svg"
 
 interface Options {
@@ -49,6 +51,7 @@ interface Options {
 const DEFAULTS: Options = { maxWidth: 120, maxHeight: 40, caption: true, fontFiles: [], textScale: 1 }
 const LANGUAGES = ["image", "img"]
 const SVG_LANGUAGES = ["svg-render"]
+const DOT_LANGUAGES = ["dot", "graphviz"]
 /** Used when the terminal does not report its pixel size (e.g. the half-block fallback). */
 const FALLBACK_CELL = { width: 9, height: 18 }
 const CACHE_LIMIT = 24
@@ -233,6 +236,8 @@ export function gridColumns(count: number, available: number): number {
 /** A loaded image the viewer can show. */
 export interface ViewerItem {
   readonly label: string
+  /** The file path or URL, for opening externally and copying. */
+  readonly target: string
   readonly image: NativeImage
 }
 
@@ -314,7 +319,11 @@ class ImageBlock extends BoxRenderable {
     const index = loaded.indexOf(item)
     if (index < 0) return
     this.open(
-      loaded.map((entry) => ({ label: entry.ref.label, image: entry.native! })),
+      loaded.map((entry) => ({
+        label: entry.ref.label,
+        target: entry.ref.kind === "file" ? entry.ref.file : entry.ref.kind === "url" ? entry.ref.url : entry.ref.label,
+        image: entry.native!,
+      })),
       index,
     )
   }
@@ -368,9 +377,26 @@ interface ViewerHost extends CellSource {
   on(event: "resize", listener: () => void): unknown
   off(event: "resize", listener: () => void): unknown
   requestRender(): void
+  copyToClipboardOSC52?(text: string): boolean
 }
 
-/** A full-terminal overlay showing one image fitted to the screen; ←/→ browse its block, Esc or a click closes it. */
+/** Opens a file or URL with the desktop's default application. */
+function openExternally(target: string): boolean {
+  const command =
+    process.platform === "darwin" ? ["open", target] : process.platform === "win32" ? ["explorer", target] : ["xdg-open", target]
+  try {
+    Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A full-terminal overlay showing one image fitted to the screen. +/- or the wheel zoom, arrows or a drag pan,
+ * n/p or ←/→ at full view browse the block, o opens it externally, y copies its path; Esc, q or a click outside the
+ * picture closes.
+ */
 class Viewer {
   private overlay?: BoxRenderable
   private image?: FittedImage
@@ -378,6 +404,9 @@ class Viewer {
   private hint?: TextRenderable
   private items: ViewerItem[] = []
   private index = 0
+  private view: View = { zoom: 1, cx: 0, cy: 0 }
+  private drag?: { x: number; y: number; view: View; moved: boolean }
+  private notice?: string
   private popMode?: () => void
   private refocus?: Renderable | null
   private readonly relayout = () => this.layout()
@@ -386,10 +415,15 @@ class Viewer {
     private readonly host: RenderContext & ViewerHost,
     private readonly mode: { push(mode: string): () => void } | undefined,
     private readonly colors: () => { muted: ColorInput; text: ColorInput; background: ColorInput },
+    private readonly external: (target: string) => boolean = openExternally,
   ) {}
 
   get isOpen(): boolean {
     return this.overlay !== undefined
+  }
+
+  get zoomed(): boolean {
+    return this.view.zoom > 1
   }
 
   open(items: ViewerItem[], index: number) {
@@ -411,10 +445,28 @@ class Viewer {
       justifyContent: "center",
       gap: 1,
     })
+    overlay.onMouseDown = (event) => {
+      if (event.button !== 0) return
+      this.drag = { x: event.x, y: event.y, view: this.view, moved: false }
+    }
+    overlay.onMouseDrag = (event) => this.dragTo(event.x, event.y)
     overlay.onMouseUp = (event) => {
       if (event.button !== 0) return
       event.stopPropagation()
-      this.close()
+      const drag = this.drag
+      // A multiplexer may keep the drag motion to itself and send only the press and release, so a release away
+      // from the press is a drag too: pan by the whole distance at once.
+      const moved = drag !== undefined && (drag.moved || event.x !== drag.x || event.y !== drag.y)
+      if (moved) this.dragTo(event.x, event.y)
+      this.drag = undefined
+      // Only a click on the backdrop closes; clicks and drags on the picture are for panning.
+      if (!moved && !event.isDragging && !this.onImage(event.x, event.y)) this.close()
+    }
+    overlay.onMouseScroll = (event) => {
+      const direction = event.scroll?.direction
+      if (direction !== "up" && direction !== "down") return
+      event.stopPropagation()
+      this.zoomAtPointer(direction === "up" ? ZOOM_STEP : 1 / ZOOM_STEP, event.x, event.y)
     }
     this.header = new TextRenderable(this.host, { content: "", fg: colors.text, wrapMode: "none" })
     this.image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
@@ -435,6 +487,7 @@ class Viewer {
     const overlay = this.overlay
     if (!overlay) return
     this.overlay = undefined
+    this.drag = undefined
     this.host.off("resize", this.relayout)
     this.popMode?.()
     this.popMode = undefined
@@ -448,24 +501,125 @@ class Viewer {
     this.host.requestRender()
   }
 
+  /** Shows the next (1) or previous (-1) image of the block. */
   step(delta: number) {
     if (!this.overlay || this.items.length < 2) return
     this.index = (this.index + delta + this.items.length) % this.items.length
     this.show()
   }
 
+  /** ←/→: pan when zoomed in, otherwise browse. */
+  horizontal(delta: number) {
+    if (this.zoomed) this.pan(delta * 0.25, 0)
+    else this.step(delta)
+  }
+
+  vertical(delta: number) {
+    if (this.zoomed) this.pan(0, delta * 0.25)
+  }
+
+  zoomBy(factor: number) {
+    this.setView(this.current && zoomAt(this.view, factor, 0.5, 0.5, this.current.image.width, this.current.image.height))
+  }
+
+  resetZoom() {
+    if (this.current) this.setView(initialView(this.current.image.width, this.current.image.height))
+  }
+
+  openCurrent() {
+    const item = this.current
+    if (!item) return
+    this.flash(this.external(item.target) ? `opened ${item.label}` : "could not open it")
+  }
+
+  copyCurrent() {
+    const item = this.current
+    if (!item) return
+    const copied = this.host.copyToClipboardOSC52?.(item.target) ?? false
+    this.flash(copied ? "copied its path" : "the terminal cannot copy (no OSC 52)")
+  }
+
+  private get current(): ViewerItem | undefined {
+    return this.overlay ? this.items[this.index] : undefined
+  }
+
+  private pan(dx: number, dy: number) {
+    const item = this.current
+    if (item) this.setView(panBy(this.view, dx, dy, item.image.width, item.image.height))
+  }
+
+  private zoomAtPointer(factor: number, x: number, y: number) {
+    const item = this.current
+    const image = this.image
+    if (!item || !image || image.width <= 0 || image.height <= 0) return
+    const fx = Math.min(1, Math.max(0, (x - image.screenX + 0.5) / image.width))
+    const fy = Math.min(1, Math.max(0, (y - image.screenY + 0.5) / image.height))
+    this.setView(zoomAt(this.view, factor, fx, fy, item.image.width, item.image.height))
+  }
+
+  private onImage(x: number, y: number): boolean {
+    const image = this.image
+    if (!image) return false
+    return x >= image.screenX && x < image.screenX + image.width && y >= image.screenY && y < image.screenY + image.height
+  }
+
+  private dragTo(x: number, y: number) {
+    const drag = this.drag
+    const item = this.current
+    const image = this.image
+    if (!drag || !item || !image || image.width <= 0 || image.height <= 0) return
+    if (x !== drag.x || y !== drag.y) drag.moved = true
+    if (drag.view.zoom <= 1) return
+    // Dragging right by the image's width shows one screenful further left.
+    this.setView(
+      panBy(drag.view, -(x - drag.x) / image.width, -(y - drag.y) / image.height, item.image.width, item.image.height),
+    )
+  }
+
+  private setView(view: View | undefined) {
+    const item = this.current
+    if (!view || !item || !this.image) return
+    this.view = clampView(view, item.image.width, item.image.height)
+    this.image.crop = cropOf(this.view, item.image.width, item.image.height)
+    this.updateText()
+    this.host.requestRender()
+  }
+
+  private flash(notice: string) {
+    this.notice = notice
+    this.updateText()
+    this.host.requestRender()
+  }
+
   private show() {
-    const item = this.items[this.index]
-    if (!item || !this.image || !this.header || !this.hint) return
-    const position = this.items.length > 1 ? `  ·  ${this.index + 1}/${this.items.length}` : ""
-    this.header.content = `${item.label}  ·  ${item.image.width}×${item.image.height}${position}`
-    this.hint.content = `${this.items.length > 1 ? "←/→ browse  ·  " : ""}esc or click to close`
+    const item = this.current
+    if (!item || !this.image) return
+    this.notice = undefined
+    this.view = initialView(item.image.width, item.image.height)
+    this.image.crop = undefined
     this.image.source = item.image
+    this.updateText()
     this.layout()
   }
 
+  private updateText() {
+    const item = this.current
+    if (!item || !this.header || !this.hint) return
+    const position = this.items.length > 1 ? `  ·  ${this.index + 1}/${this.items.length}` : ""
+    const zoom = this.zoomed ? `  ·  ${Math.round(this.view.zoom * 100)}%` : ""
+    this.header.content = `${item.label}  ·  ${item.image.width}×${item.image.height}${zoom}${position}`
+    const browse = this.items.length > 1 ? (this.zoomed ? "n/p browse" : "←/→ browse") : undefined
+    const keys = [
+      this.zoomed ? "arrows or drag pan  ·  0 fit" : "+/- or wheel zoom",
+      browse,
+      "o open  ·  y copy path",
+      "esc close",
+    ]
+    this.hint.content = this.notice ?? keys.filter(Boolean).join("  ·  ")
+  }
+
   private layout() {
-    const item = this.items[this.index]
+    const item = this.current
     if (!item || !this.image) return
     // Two text lines and their gaps, plus a row of margin top and bottom.
     const fitted = fitCells({
@@ -545,6 +699,10 @@ class SvgBlock extends BoxRenderable {
     private readonly snapshot: (columns: number) => Snapshot,
     private readonly options: Options,
     private readonly colors: { muted: ColorInput; error: ColorInput },
+    /** Names the block in error lines. */
+    private readonly kind: string = "svg-render",
+    /** Turns the block's source into SVG first, e.g. by running Graphviz. */
+    private readonly prepare?: (source: string, snapshot: Snapshot) => Promise<string>,
   ) {
     super(host, { width: "100%", flexDirection: "column", marginTop: 1, marginBottom: 1 })
     this.image = new ImageRenderable(host, { width: 1, height: 1, fit: "fill", protocol: "auto" })
@@ -566,10 +724,11 @@ class SvgBlock extends BoxRenderable {
     // guess, so redraw once it is known; give up after ~10 s (some terminals never report it).
     if (this.retryTimer) clearTimeout(this.retryTimer)
     if (!this.host.resolution) this.waitForResolution()
-    const key = JSON.stringify([this.source, snapshot, this.options.textScale, this.options.maxHeight])
+    const key = JSON.stringify([this.kind, this.source, snapshot, this.options.textScale, this.options.maxHeight])
     this.cache
       .get(key, async () => {
-        const rendered = await rasterise(this.source, snapshot, {
+        const svg = this.prepare ? await this.prepare(this.source, snapshot) : this.source
+        const rendered = await rasterise(svg, snapshot, {
           textScale: this.options.textScale,
           maxRows: this.options.maxHeight,
         })
@@ -586,7 +745,7 @@ class SvgBlock extends BoxRenderable {
         (error) => {
           if (this.isDestroyed || generation !== this.generation) return
           const reason = error instanceof Error ? error.message : String(error)
-          this.showError(`svg-render: ${reason}`)
+          this.showError(`${this.kind}: ${reason}`)
         },
       )
   }
@@ -680,10 +839,22 @@ export default Plugin.define({
       commands: [
         { title: "Close image", bind: "escape", run: () => viewer.close() },
         { title: "Close image", bind: "q", run: () => viewer.close() },
-        { title: "Previous image", bind: "left", run: () => viewer.step(-1) },
-        { title: "Previous image", bind: "h", run: () => viewer.step(-1) },
-        { title: "Next image", bind: "right", run: () => viewer.step(1) },
-        { title: "Next image", bind: "l", run: () => viewer.step(1) },
+        { title: "Pan left or previous image", bind: "left", run: () => viewer.horizontal(-1) },
+        { title: "Pan left or previous image", bind: "h", run: () => viewer.horizontal(-1) },
+        { title: "Pan right or next image", bind: "right", run: () => viewer.horizontal(1) },
+        { title: "Pan right or next image", bind: "l", run: () => viewer.horizontal(1) },
+        { title: "Pan up", bind: "up", run: () => viewer.vertical(-1) },
+        { title: "Pan up", bind: "k", run: () => viewer.vertical(-1) },
+        { title: "Pan down", bind: "down", run: () => viewer.vertical(1) },
+        { title: "Pan down", bind: "j", run: () => viewer.vertical(1) },
+        { title: "Next image", bind: "n", run: () => viewer.step(1) },
+        { title: "Previous image", bind: "p", run: () => viewer.step(-1) },
+        { title: "Zoom in", bind: "+", run: () => viewer.zoomBy(ZOOM_STEP) },
+        { title: "Zoom in", bind: "=", run: () => viewer.zoomBy(ZOOM_STEP) },
+        { title: "Zoom out", bind: "-", run: () => viewer.zoomBy(1 / ZOOM_STEP) },
+        { title: "Fit image", bind: "0", run: () => viewer.resetZoom() },
+        { title: "Open image externally", bind: "o", run: () => viewer.openCurrent() },
+        { title: "Copy image path", bind: "y", run: () => viewer.copyCurrent() },
       ],
     }))
     const openViewer = (items: ViewerItem[], index: number) => viewer.open(items, index)
@@ -709,9 +880,17 @@ export default Plugin.define({
       return new SvgBlock(renderer, block.text, svgCache, snapshot, options, colors())
     }
 
+    const renderDot: MarkdownCodeBlockRenderer = (block) => {
+      if (!block.closed || !block.text.trim()) return undefined
+      return new SvgBlock(renderer, block.text, svgCache, snapshot, options, colors(), "graphviz", (source, snap) =>
+        dotToSvg(source, snap.palette, snap.font.family),
+      )
+    }
+
     const unregister = [
       ...LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderImages)),
       ...SVG_LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderSvg)),
+      ...DOT_LANGUAGES.map((language) => context.markdown.registerCodeBlockRenderer(language, renderDot)),
     ]
     return () => {
       viewer.close()

@@ -171,7 +171,7 @@ describe("plugin in a headless renderer", () => {
       },
     }
     const cleanup = await plugin.setup(context as never)
-    expect(Object.keys(renderers).sort()).toEqual(["image", "img", "svg-render"])
+    expect(Object.keys(renderers).sort()).toEqual(["dot", "graphviz", "image", "img", "svg-render"])
 
     const style = SyntaxStyle.fromStyles({}, (setup.renderer as never as { nativeScene: never }).nativeScene)
     const markdown = new MarkdownRenderable(setup.renderer, {
@@ -280,7 +280,27 @@ describe("plugin in a headless renderer", () => {
     expect(images()).toHaveLength(3)
     let frame = setup.captureCharFrame()
     expect(frame).toContain("wide.png  ·  32×16  ·  1/2")
-    expect(frame).toContain("esc or click to close")
+    expect(frame).toContain("+/- or wheel zoom  ·  ←/→ browse")
+    expect(frame).toContain("esc close")
+
+    // Zoom crops the image; arrows then pan instead of browsing, and 0 fits it again.
+    const viewerImage = images()[2]!
+    press("+")
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("wide.png  ·  32×16  ·  150%  ·  1/2")
+    expect(viewerImage.crop).toEqual({ left: 6, top: 3, width: 21, height: 11 })
+    press("right")
+    await setup.renderOnce()
+    expect(viewerImage.crop!.left).toBeGreaterThan(6)
+    expect(setup.captureCharFrame()).toContain("1/2")
+    press("0")
+    await setup.renderOnce()
+    expect(viewerImage.crop).toBeUndefined()
+    // The wheel zooms around the pointer: at the image's left edge the crop stays at the left.
+    await setup.mockMouse.scroll(viewerImage.screenX, viewerImage.screenY + 1, "up")
+    await setup.renderOnce()
+    expect(viewerImage.crop?.left).toBe(0)
+    press("0")
 
     press("right")
     await setup.renderOnce()
@@ -293,12 +313,35 @@ describe("plugin in a headless renderer", () => {
     await setup.renderOnce()
     expect(modes).toEqual([])
     expect(images()).toHaveLength(2)
-    expect(setup.captureCharFrame()).not.toContain("esc or click to close")
+    expect(setup.captureCharFrame()).not.toContain("esc close")
 
-    // A click anywhere on the viewer closes it too.
     await setup.mockMouse.click(tall!.screenX + 1, tall!.screenY + 1)
     await setup.renderOnce()
     expect(setup.captureCharFrame()).toContain("tall.png  ·  16×32  ·  2/2")
+    const shown = images()[2]!
+    const centre = { x: shown.screenX + Math.floor(shown.width / 2), y: shown.screenY + Math.floor(shown.height / 2) }
+
+    // Clicking the picture keeps the viewer open.
+    await setup.mockMouse.click(centre.x, centre.y)
+    await setup.renderOnce()
+    expect(modes).toEqual(["show-image-viewer"])
+
+    // A drag on the picture pans instead of closing, also when only the press and release arrive (as in Zellij).
+    press("+")
+    press("+")
+    await setup.renderOnce()
+    const before = shown.crop!
+    await setup.mockMouse.pressDown(centre.x, centre.y)
+    await setup.mockMouse.release(centre.x, centre.y - 4)
+    await setup.renderOnce()
+    expect(modes).toEqual(["show-image-viewer"])
+    expect(shown.crop!.top).toBeGreaterThan(before.top)
+    await setup.mockMouse.drag(centre.x, centre.y, centre.x, centre.y + 4)
+    await setup.renderOnce()
+    expect(modes).toEqual(["show-image-viewer"])
+    expect(shown.crop!.top).toBeLessThanOrEqual(before.top)
+
+    // A click on the backdrop closes it.
     await setup.mockMouse.click(0, 0)
     await setup.renderOnce()
     expect(modes).toEqual([])
@@ -372,6 +415,58 @@ describe("plugin in a headless renderer", () => {
     expect(frame).toContain("svg-render:")
     expect(frame).toContain("Done")
     expect(frame).not.toContain("<svg")
+
+    markdown.destroy()
+    if (typeof cleanup === "function") await cleanup()
+  })
+
+  test.skipIf(Bun.which("dot") === null)("draws ```dot fences with Graphviz, and reports DOT errors in place", async () => {
+    const renderers: Record<string, MarkdownCodeBlockRenderer> = {}
+    const cleanup = await plugin.setup({
+      options: {},
+      renderer: setup.renderer,
+      location: { directory: dir },
+      theme: {},
+      themeMode: "dark",
+      markdown: {
+        registerCodeBlockRenderer(language: string, render: MarkdownCodeBlockRenderer) {
+          renderers[language] = render
+          return () => delete renderers[language]
+        },
+      },
+    } as never)
+    const style = SyntaxStyle.fromStyles({}, (setup.renderer as never as { nativeScene: never }).nativeScene)
+    const markdown = new MarkdownRenderable(setup.renderer, {
+      width: "100%",
+      syntaxStyle: style,
+      content: "Graph:\n\n```dot\ndigraph { a -> b }\n```\n\n```graphviz\ndigraph { a -> }\n```\n\nDone\n",
+      renderBlock: createMarkdownCodeBlockRenderer(renderers),
+    })
+    setup.renderer.root.add(markdown)
+    const drawn = () => {
+      const found: ImageRenderable[] = []
+      const walk = (node: Renderable) => {
+        if (node instanceof ImageRenderable && node.image !== null) found.push(node)
+        for (const child of node.getChildren() as Renderable[]) walk(child)
+      }
+      walk(markdown)
+      return found
+    }
+    const deadline = Date.now() + 5_000
+    while (!(drawn().length === 1 && setup.captureCharFrame().includes("graphviz:")) && Date.now() < deadline) {
+      await setup.renderOnce()
+      await Bun.sleep(10)
+    }
+    await setup.renderOnce()
+
+    // A two-node top-down graph is taller than wide.
+    const image = drawn()[0]!
+    expect(image.height * 2).toBeGreaterThan(image.width)
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain("Graph:")
+    expect(frame).toMatch(/graphviz: .*syntax error/i)
+    expect(frame).toContain("Done")
+    expect(frame).not.toContain("digraph")
 
     markdown.destroy()
     if (typeof cleanup === "function") await cleanup()

@@ -1,6 +1,6 @@
 ---
 name: svg-render
-description: Draw charts, graphs, diagrams and other graphics inline in the OpenCode chat by writing SVG in a ```svg-render block, themed to match the chat. Use when the user asks for a chart, graph, plot, visualisation, diagram, flowchart, timeline, comparison graphic or "show me visually", or when numbers or structure would be clearer as a picture than as a table or prose.
+description: Draw charts, graphs, diagrams and other graphics inline in the OpenCode chat by writing SVG in a ```svg-render block, themed to match the chat. Use when the user asks for a chart, graph, plot, visualisation, diagram, flowchart, timeline, comparison graphic or "show me visually", or when numbers or structure would be clearer as a picture than as a table or prose. Also covers ```dot (Graphviz) blocks for graphs and flowcharts.
 ---
 
 # Draw graphics inline with ```svg-render
@@ -99,6 +99,32 @@ bun /path/to/opencode-show-image/preview.ts /path/to/scratch/chart.svg -o /path/
 
 Look for clipped or overlapping text, labels off their marks, wrong proportions. Fix, re-render, then paste the
 **same SVG** into the ```svg-render block. A parse error shows in the chat as a short `svg-render: …` line.
+
+## Graphs and flowcharts: use ```dot
+
+For anything that is boxes joined by arrows (dependency graphs, pipelines, state machines, call graphs, org charts,
+flowcharts), write Graphviz DOT in a ```dot (or ```graphviz) block instead of placing SVG boxes by hand. Graphviz does
+the layout; the plugin themes it and puts it on the same card as ```svg-render.
+
+````markdown
+```dot
+digraph {
+  rankdir=LR
+  node [shape=box]
+  parse -> plan -> build
+  build -> test [label="ok"]
+  build -> parse [style=dashed, label="retry"]
+  test [color="var(--success)"]
+}
+```
+````
+
+- Nodes are filled with the panel colour and outlined, edges and edge labels are muted, the font is the terminal's.
+  These are only defaults: set `color`, `fillcolor`, `fontcolor` or `style` yourself to override them.
+- Theme tokens work in **quoted** attribute values: `color="var(--c2)"`, `fillcolor="var(--c1-soft)"`.
+- `fontsize=14` (Graphviz's default) matches the chat text. Wide graphs shrink to fit, so prefer the default
+  top-to-bottom layout for long chains and keep labels short.
+- A DOT error shows as a `graphviz: …` line with Graphviz's message. It needs `dot` installed (`graphviz` package).
 
 ## Templates
 

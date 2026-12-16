@@ -1,7 +1,7 @@
 {
   "name": "opencode-show-image",
   "version": "0.2.0",
-  "description": "Draws ```image and ```svg-render fenced code blocks as inline pictures in the OpenCode TUI",
+  "description": "Draws ```image, ```svg-render and ```dot fenced code blocks as inline pictures in the OpenCode TUI",
   "type": "module",
   "private": true,
   "license": "MIT",

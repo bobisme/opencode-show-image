@@ -26,6 +26,14 @@ Write the block in your reply text, outside any tool call:
 - Prefer absolute paths: relative ones resolve against the session's directory, which may not be where you think.
 - Each image is captioned with its path, so don't repeat the path in prose right before it.
 
+## Several images and the viewer
+
+- Several lines in one block show **side by side** in a wrapping grid when each can keep at least 32 columns, so put
+  images to compare (before/after, variants) in one block.
+- The user can **click** an image to view it full screen: zoom with `+`/`-` or the wheel, pan with the arrows or a
+  drag, browse the block with `←`/`→` (or `n`/`p` while zoomed), `o` opens it in the system viewer, `y` copies its
+  path, `Esc` or a click outside the picture closes. Mention this when a picture has small detail.
+
 ## Rules
 
 - **Check the file exists first** (glob, ls, or reading it) when you are not sure. A missing file shows as a short
