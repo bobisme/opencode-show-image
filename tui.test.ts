@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { deflateSync } from "node:zlib"
 import path from "node:path"
-import plugin, { fitCells, parseBlock, resolveRef } from "./tui"
+import plugin, { cellPixels, fitCells, parseBlock, resolveRef } from "./tui"
 
 /** A minimal RGBA PNG, so the test needs no image fixtures checked in. */
 function png(width: number, height: number): Uint8Array {
@@ -108,6 +108,26 @@ describe("fitCells", () => {
   })
   test("respects maxWidth", () => {
     expect(fitCells({ ...base, available: 300, imageWidth: 2000, imageHeight: 100 }).width).toBe(120)
+  })
+})
+
+describe("cellPixels", () => {
+  // 100 x 50 cells of 9 x 18 px.
+  const host = { resolution: { width: 900, height: 900 }, terminalWidth: 100, terminalHeight: 50, width: 100, height: 40 }
+  test("divides the pixel size by the terminal's columns and rows, not the render area", () => {
+    expect(cellPixels(host, {})).toEqual({ width: 9, height: 18 })
+  })
+  test("is unknown without a pixel size", () => {
+    expect(cellPixels({ ...host, resolution: null }, {})).toBeNull()
+    expect(cellPixels({ ...host, resolution: { width: 0, height: 0 } }, {})).toBeNull()
+  })
+  test("ignores Zellij, whose pixel size is the whole window's", () => {
+    expect(cellPixels(host, { ZELLIJ: "0" })).toBeNull()
+  })
+  test("rejects cell shapes no font has", () => {
+    // A pane half the window's width, as a multiplexer that is not detected would report it: square cells.
+    expect(cellPixels({ ...host, resolution: { width: 1800, height: 900 } }, {})).toBeNull()
+    expect(cellPixels({ ...host, resolution: { width: 300, height: 900 } }, {})).toBeNull()
   })
 })
 

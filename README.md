@@ -7,7 +7,9 @@ An OpenCode TUI plugin that turns two kinds of fenced code block into pictures, 
   match the chat.
 
 OpenTUI's `ImageRenderable` does the drawing, so the terminal protocol is picked automatically: kitty graphics
-(kitty, Ghostty, WezTerm), sixel, or a half-block fallback elsewhere. It also works inside Zellij. While a reply is
+(kitty, Ghostty, WezTerm), sixel, or a half-block fallback elsewhere. It also works inside Zellij, where images
+assume cells twice as tall as wide: Zellij reports the whole window's pixel size to every pane, so the real cell
+shape cannot be measured there. While a reply is
 still streaming, a block shows as plain code; it turns into the picture once its closing fence arrives.
 
 ## `image` blocks

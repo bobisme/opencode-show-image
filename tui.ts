@@ -102,6 +102,54 @@ export function parseBlock(text: string): string[] {
     .filter((line) => line && !line.startsWith("#"))
 }
 
+/** The renderer fields used to work out a cell's pixel size. */
+export interface CellSource {
+  readonly resolution?: { width: number; height: number } | null
+  readonly terminalWidth?: number
+  readonly terminalHeight?: number
+  readonly width: number
+  readonly height: number
+}
+
+/**
+ * A terminal cell's size in pixels, or null when it cannot be trusted.
+ *
+ * OpenTUI divides the terminal's reported pixel size (CSI 14t) by its columns and rows. Inside Zellij the reply
+ * describes the whole window while the columns and rows are the pane's, so a pane in a vertical split gets cells twice
+ * as wide as they are and every image is squashed. Zellij gives no way to tell, so its reply is ignored, and any
+ * other result outside the shapes real fonts have (height 1.2 to 3.2 times the width) is treated as wrong too.
+ */
+export function cellPixels(
+  host: CellSource,
+  env: Record<string, string | undefined> = process.env,
+): { width: number; height: number } | null {
+  if (env.ZELLIJ !== undefined) return null
+  const resolution = host.resolution
+  const columns = host.terminalWidth ?? host.width
+  const rows = host.terminalHeight ?? host.height
+  if (!resolution || resolution.width <= 0 || resolution.height <= 0 || columns <= 0 || rows <= 0) return null
+  const cell = { width: resolution.width / columns, height: resolution.height / rows }
+  const aspect = cell.height / cell.width
+  return aspect >= 1.2 && aspect <= 3.2 ? cell : null
+}
+
+/** An ImageRenderable that sizes by the trusted cell shape, so it draws what fitCells laid out. */
+class FittedImage extends ImageRenderable {
+  constructor(
+    private readonly cellHost: CellSource,
+    ctx: RenderContext,
+    options: ConstructorParameters<typeof ImageRenderable>[1],
+  ) {
+    super(ctx, options)
+  }
+
+  override get cellAspectRatio(): number {
+    // Called during construction, before cellHost is assigned.
+    const cell = this.cellHost && cellPixels(this.cellHost)
+    return cell ? cell.height / cell.width : FALLBACK_CELL.height / FALLBACK_CELL.width
+  }
+}
+
 /**
  * Fits an image of `imageWidth` x `imageHeight` pixels into the space available, in cells. `cellAspect` is a cell's
  * height over its width; `cellPixelWidth`, when the terminal reports it, stops small images being blown up.
@@ -175,7 +223,7 @@ class ImageBlock extends BoxRenderable {
   private available: number
 
   constructor(
-    private readonly host: RenderContext & { resolution?: { width: number; height: number } | null },
+    private readonly host: RenderContext & CellSource,
     refs: Resolved[],
     private readonly cache: ImageCache,
     private readonly options: Options,
@@ -195,7 +243,7 @@ class ImageBlock extends BoxRenderable {
       this.note(frame, `${ref.label}: ${ref.reason}`, this.colors.error)
       return
     }
-    const image = new ImageRenderable(this.host, { width: 1, height: 1, fit: "fit", protocol: "auto" })
+    const image = new FittedImage(this.host, this.host, { width: 1, height: 1, fit: "fit", protocol: "auto" })
     item.image = image
     frame.add(image)
     if (this.options.caption) this.note(frame, ref.label, this.colors.muted)
@@ -224,8 +272,7 @@ class ImageBlock extends BoxRenderable {
 
   private layoutItem(item: Item) {
     if (!item.image || !item.size) return
-    const resolution = this.host.resolution
-    const cellPixelWidth = resolution && this.host.width > 0 ? resolution.width / this.host.width : undefined
+    const cellPixelWidth = cellPixels(this.host)?.width
     const fitted = fitCells({
       available: this.available,
       imageWidth: item.size.width,
@@ -249,10 +296,10 @@ class ImageBlock extends BoxRenderable {
   }
 }
 
-type Host = RenderContext & {
-  nativeScene?: { resourceContext?: unknown }
-  resolution?: { width: number; height: number } | null
-}
+type Host = RenderContext &
+  CellSource & {
+    nativeScene?: { resourceContext?: unknown }
+  }
 
 interface RenderedSvg {
   readonly image: NativeImage
@@ -422,11 +469,7 @@ export default Plugin.define({
 
     const snapshot = (columns: number): Snapshot => {
       fonts ??= resolveFonts(options.fontFamily, options.fontFiles)
-      const resolution = renderer.resolution
-      const cell =
-        resolution && renderer.width > 0 && renderer.height > 0
-          ? { width: resolution.width / renderer.width, height: resolution.height / renderer.height }
-          : FALLBACK_CELL
+      const cell = cellPixels(renderer) ?? FALLBACK_CELL
       const mode = context.themeMode === "light" ? "light" : "dark"
       const result: Snapshot = {
         palette: paletteFromTheme(context.theme as unknown as ThemeLike, mode, fonts.family),
